@@ -78,7 +78,8 @@ INTAKE_QUEUE_MAX = 40                # stop adding while this many are still wai
 # have a short window to remove it in the portal. Random so sends don't look machine-timed.
 INTAKE_GRACE_HOURS_MIN = 1
 INTAKE_GRACE_HOURS_MAX = 2
-INTAKE_POST_MAX_AGE_DAYS = 45        # ignore old posts
+INTAKE_THREADS = 2                   # read this many of the newest monthly threads (this month + last)
+INTAKE_POST_MAX_AGE_DAYS = 75        # ignore posts older than this (covers last month's thread)
 INTAKE_MAX_POSTS_PER_RUN = 60        # cap on Claude calls per run (cost control)
 
 # --------------------------------------------------------------------------- #
@@ -117,3 +118,12 @@ BOUNCE_LIMIT = 3
 # --------------------------------------------------------------------------- #
 POLL_REPLIES_SECONDS = 60            # how often to check Gmail for replies
 SEND_CHECK_SECONDS = 120             # how often to see if it's time to send
+
+# After a failed attempt the wait doubles each time, up to these limits, and returns to normal
+# as soon as one succeeds. Stops a broken login or empty API balance being hammered.
+SEND_BACKOFF_MAX_SECONDS = 30 * 60
+POLL_BACKOFF_MAX_SECONDS = 5 * 60    # kept short: reply alerts should come back quickly
+
+# A reply that arrived while Claude was unavailable is alerted at once, then sorted later.
+PENDING_REPLY_RETRY_SECONDS = 10 * 60
+PENDING_REPLY_MAX_FAILURES = 6       # give up sorting a reply that keeps failing on its own

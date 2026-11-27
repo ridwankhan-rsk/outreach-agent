@@ -255,6 +255,7 @@ class EngineTests(unittest.TestCase):
             mock.patch("voice.fact_check", return_value={"ok": True, "problems": []}),
             mock.patch("gmail_client.send_email", side_effect=fake_send),
             mock.patch("gmail_client.rfc_message_id", return_value="<id@x>"),
+            mock.patch("gmail_client.check_login"),
             mock.patch("notify.priority_alert"),
             mock.patch("notify.quiet_notice"),
         ]
@@ -518,6 +519,7 @@ class ResumeEngineTests(unittest.TestCase):
                   mock.patch("voice.fact_check", return_value={"ok": True, "problems": []}),
                   mock.patch("gmail_client.send_email", side_effect=fake_send),
                   mock.patch("gmail_client.rfc_message_id", return_value="<id@x>"),
+                  mock.patch("gmail_client.check_login"),
                   mock.patch("notify.priority_alert"), mock.patch("notify.quiet_notice")]:
             p.start()
         self.addCleanup(mock.patch.stopall)
@@ -690,6 +692,13 @@ class IntakeJudgeTests(unittest.TestCase):
         self.assertEqual(row["name"], "")
         self.assertEqual(intake.campaign_for(row), "hiring_team")
 
+    def test_personal_mailboxes_rejected(self):
+        for dom in ["gmail.com", "outlook.com", "yahoo.com", "proton.me", "alumni.somecollege.edu"]:
+            post = f"Firm | Engineer | NYC. someone@{dom}"
+            self.assertEqual(
+                intake.judge(post, found(company="Firm", contact_email=f"someone@{dom}"))[1],
+                "personal mailbox, not a company address", dom)
+
     def test_non_us_email_domains_rejected_even_if_claude_says_us(self):
         for dom in ["firm.ch", "firm.co.uk", "firm.de", "firm.ca", "firm.in"]:
             post = f"Firm | Engineer | NYC. jobs@{dom}"
@@ -733,7 +742,7 @@ class IntakeRunTests(unittest.TestCase):
             return found(company=company, contact_email=intake.EMAIL_RE.findall(text)[0],
                          note=f"{company} builds things for customers.")
 
-        for p in [mock.patch("intake.latest_thread", return_value={"id": "9", "title": "Ask HN: Who is hiring? (X)"}),
+        for p in [mock.patch("intake.recent_threads", return_value=[{"id": "9", "title": "Ask HN: Who is hiring? (X)"}]),
                   mock.patch("intake.fetch_posts", side_effect=lambda _: list(self.posts)),
                   mock.patch("intake.extract", side_effect=fake_extract)]:
             p.start()
@@ -789,10 +798,301 @@ class IntakeRunTests(unittest.TestCase):
         self.assertEqual(s["added"], 2)
         self.assertEqual(s["skipped"]["on suppression list"], 1)
 
+    def test_reads_the_two_newest_threads_and_survives_one_failing(self):
+        """Last month's thread adds leads too; if one thread can't be read the other still works."""
+        by_thread = {
+            "10": [{"id": "101", "ts": int(time.time()) - 60, "text": "Nov | NYC. jobs@novco.example"}],
+            "11": [{"id": "111", "ts": int(time.time()) - 50 * 86400, "text": "Oct | NYC. jobs@octco.example"}],
+        }
+        threads = [{"id": "10", "title": "Ask HN: Who is hiring? (November)"},
+                   {"id": "11", "title": "Ask HN: Who is hiring? (October)"}]
+
+        def fake_extract(text):
+            company = text.split(" |")[0]
+            return found(company=company, contact_email=intake.EMAIL_RE.findall(text)[0])
+
+        with mock.patch("intake.recent_threads", return_value=threads), \
+             mock.patch("intake.fetch_posts", side_effect=lambda tid: list(by_thread[tid])), \
+             mock.patch("intake.extract", side_effect=fake_extract):
+            s = intake.run_once()
+        self.assertEqual({lead["org"] for lead in s["leads"]}, {"Nov", "Oct"})     # 50-day-old post accepted
+        self.assertIn("November", s["thread"]); self.assertIn("October", s["thread"])
+
+        fresh_db()
+        def flaky(tid):
+            if tid == "11":
+                raise OSError("HN down")
+            return list(by_thread[tid])
+        with mock.patch("intake.recent_threads", return_value=threads), \
+             mock.patch("intake.fetch_posts", side_effect=flaky), \
+             mock.patch("intake.extract", side_effect=fake_extract):
+            self.assertEqual({lead["org"] for lead in intake.run_once()["leads"]}, {"Nov"})
+
+    def test_post_older_than_the_limit_is_ignored(self):
+        old = [{"id": "201", "ts": int(time.time()) - 90 * 86400, "text": "Old | jobs@oldco.example"}]
+        with mock.patch("intake.fetch_posts", side_effect=lambda _: list(old)):
+            s = intake.run_once()
+        self.assertEqual((s["added"], s["skipped"]["too old"]), (0, 1))
+
     def test_extraction_error_is_retried_next_run(self):
         with mock.patch("intake.extract", side_effect=RuntimeError("api down")):
             self.assertEqual(intake.run_once()["added"], 0)
         self.assertEqual(intake.run_once()["added"], 3)           # not marked seen, so tried again
+
+
+class EmptyQueueBannerTests(unittest.TestCase):
+    def setUp(self):
+        fresh_db()
+
+    def test_banner_only_when_nothing_found_and_nothing_waiting_and_once_a_day(self):
+        import daemon
+        with mock.patch("notify.quiet_notice") as banner:
+            daemon.warn_if_queue_empty({"added": 3})                 # leads were just added: no banner
+            banner.assert_not_called()
+            with db.connect() as c:
+                add(c, "a@x.com")                                    # something is waiting: no banner
+            daemon.warn_if_queue_empty({"added": 0})
+            banner.assert_not_called()
+            with db.connect() as c:
+                c.execute("UPDATE leads SET status='sent'")          # queue drained
+            daemon.warn_if_queue_empty({"added": 0})
+            daemon.warn_if_queue_empty({"added": 0})                 # same day: no repeat
+            self.assertEqual(banner.call_count, 1)
+            self.assertIn("nothing queued", banner.call_args[0][0].lower())
+            with db.connect() as c:
+                db.set_state(c, "empty_queue_alert_at", str(int(time.time()) - 25 * 3600))
+            daemon.warn_if_queue_empty({"added": 0})
+            self.assertEqual(banner.call_count, 2)
+
+
+class ExpiredLoginAlertTests(unittest.TestCase):
+    """An expired Gmail login must reach you as a banner (it stops sending AND reply alerts)."""
+    def setUp(self):
+        fresh_db()
+        import logging
+        self.log = logging.getLogger("test.daemon")
+
+    def test_expired_login_alerts_once_per_window(self):
+        import daemon
+        from google.auth.exceptions import RefreshError
+        err = RefreshError("invalid_grant: Token has been expired or revoked.")
+        with mock.patch("notify.priority_alert") as alert:
+            daemon.handle_cycle_error(err, self.log)
+            daemon.handle_cycle_error(err, self.log)               # every 2 minutes: must not spam
+            self.assertEqual(alert.call_count, 1)
+            self.assertIn("login expired", alert.call_args[0][0])
+            self.assertIn("cli.py auth", alert.call_args[0][1])
+            with db.connect() as c:                                # 7 hours later it reminds again
+                db.set_state(c, "auth_alert_at", str(int(time.time()) - 7 * 3600))
+            daemon.handle_cycle_error(err, self.log)
+            self.assertEqual(alert.call_count, 2)
+
+    def test_other_errors_do_not_alert(self):
+        import daemon
+        with mock.patch("notify.priority_alert") as alert:
+            daemon.handle_cycle_error(OSError("network down"), self.log)
+        alert.assert_not_called()
+
+
+def api_error(cls, status, message):
+    """Build a real Anthropic API error without any network."""
+    response = mock.Mock(status_code=status, headers={})
+    return cls(message, response=response, body=None)
+
+
+def no_credits():
+    import anthropic
+    return api_error(anthropic.BadRequestError, 400,
+                     "Your credit balance is too low to access the Anthropic API.")
+
+
+class NoWastedDraftsTests(unittest.TestCase):
+    """An expired Gmail login must be noticed BEFORE Claude is paid to write anything."""
+    def setUp(self):
+        fresh_db(); clear_resume()
+        camps = {"recruiters": {"name": "recruiters", "required_fields": ["name", "org"],
+                                "daily_cap": 5, "followups": 1, "followup_after_days": 10,
+                                "length_words": [70, 130], "goal": "g", "audience": "a"}}
+        from google.auth.exceptions import RefreshError
+        self.generate = mock.Mock(return_value=GOOD)
+        self.followup = mock.Mock(return_value=GOOD)
+        self.login = mock.Mock(side_effect=RefreshError("invalid_grant"))
+        for p in [mock.patch.object(guard, "in_send_window", return_value=True),
+                  mock.patch.object(guard, "load_campaigns", return_value=camps),
+                  mock.patch("voice.load_profile", return_value=PROFILE),
+                  mock.patch("voice.generate_email", self.generate),
+                  mock.patch("voice.generate_followup", self.followup),
+                  mock.patch("voice.fact_check", return_value={"ok": True, "problems": []}),
+                  mock.patch("gmail_client.check_login", self.login),
+                  mock.patch("gmail_client.send_email",
+                             return_value={"id": "m", "threadId": "t"}),
+                  mock.patch("notify.priority_alert"), mock.patch("notify.quiet_notice")]:
+            p.start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_nothing_is_drafted_while_login_is_expired(self):
+        from google.auth.exceptions import RefreshError
+        with db.connect() as c:
+            add(c, "a@x.com")
+        with self.assertRaises(RefreshError):
+            engine.send_cycle()
+        self.generate.assert_not_called()
+        with db.connect() as c:                       # the lead is untouched, ready for later
+            self.assertEqual(c.execute("SELECT status FROM leads").fetchone()[0], "new")
+
+    def test_follow_up_is_not_drafted_either(self):
+        from google.auth.exceptions import RefreshError
+        with db.connect() as c:
+            add(c, "a@x.com")
+            c.execute("UPDATE leads SET status='sent'")
+            c.execute("INSERT INTO sends(lead_id,kind,thread_id,message_id,subject,body,sent_at) "
+                      "VALUES(1,'initial','T1','M1','s','hello',?)", (db.now() - 30 * 86400,))
+        with self.assertRaises(RefreshError):
+            engine.send_cycle()
+        self.followup.assert_not_called()
+
+    def test_idle_cycle_and_dry_run_do_not_need_gmail(self):
+        self.assertEqual(engine.send_cycle(), "nothing eligible to send")
+        self.login.assert_not_called()
+        with db.connect() as c:
+            add(c, "a@x.com")
+        engine.send_cycle(dry_run=True)
+        self.login.assert_not_called()
+        self.generate.assert_called()
+
+
+class AccountProblemTests(unittest.TestCase):
+    def setUp(self):
+        fresh_db()
+        import logging
+        self.log = logging.getLogger("test.health")
+
+    def test_diagnosis(self):
+        import anthropic
+        import health
+        self.assertEqual(health.diagnose(no_credits()), "api_credits")
+        self.assertEqual(health.diagnose(
+            api_error(anthropic.AuthenticationError, 401, "invalid x-api-key")), "api_key")
+        self.assertIsNone(health.diagnose(
+            api_error(anthropic.RateLimitError, 429, "rate limited")))
+        self.assertIsNone(health.diagnose(
+            api_error(anthropic.BadRequestError, 400, "max_tokens is too large")))
+        self.assertIsNone(health.diagnose(OSError("network down")))
+
+    def test_empty_credits_banner_once(self):
+        import daemon
+        with mock.patch("notify.priority_alert") as alert:
+            daemon.handle_cycle_error(no_credits(), self.log)
+            daemon.handle_cycle_error(no_credits(), self.log)
+        self.assertEqual(alert.call_count, 1)
+        self.assertIn("credits", alert.call_args[0][0].lower())
+
+    def test_backoff_doubles_caps_and_resets(self):
+        import daemon
+        self.assertEqual([daemon.retry_delay(120, n, 1800) for n in range(6)],
+                         [120, 240, 480, 960, 1800, 1800])
+        self.assertEqual(daemon.retry_delay(60, 10_000, 300), 300)
+        with mock.patch("notify.priority_alert"):
+            failures = daemon.run_job(mock.Mock(side_effect=no_credits()), 2, self.log)
+        self.assertEqual(failures, 3)
+        self.assertEqual(daemon.run_job(lambda: None, failures, self.log), 0)
+
+    def test_intake_stops_at_the_first_account_problem(self):
+        import anthropic
+        import intake
+        posts = [{"id": str(i), "ts": int(time.time()), "text": f"hiring, mail jobs@co{i}.example"}
+                 for i in range(5)]
+        extract = mock.Mock(side_effect=no_credits())
+        with mock.patch("intake.recent_threads", return_value=[{"id": "9", "title": "t"}]), \
+             mock.patch("intake.fetch_posts", return_value=posts), \
+             mock.patch("intake.extract", extract):
+            with self.assertRaises(anthropic.BadRequestError):
+                intake.run_once()
+        self.assertEqual(extract.call_count, 1)
+
+
+class UnsortedReplyTests(unittest.TestCase):
+    """A reply must reach you even when Claude cannot classify it."""
+    def setUp(self):
+        fresh_db()
+        with db.connect() as c:
+            add(c, "pat@acme.com")
+            c.execute("UPDATE leads SET status='sent'")
+            c.execute("INSERT INTO sends(lead_id,kind,thread_id,message_id,body,sent_at) "
+                      "VALUES(1,'initial','T1','M1','hello',?)", (db.now(),))
+        self.msg = {"id": "g1", "threadId": "T1", "sender": "Pat <pat@acme.com>",
+                    "subject": "Re: Hello", "auto": False, "snippet": "s",
+                    "body": "Can you talk Tuesday?", "internal_ts": db.now()}
+        self.classify = mock.Mock(side_effect=no_credits())
+        self.inbound = mock.Mock(return_value=[{"id": "g1", "threadId": "T1"}])
+        self.alert, self.quiet = mock.Mock(), mock.Mock()
+        for p in [mock.patch("gmail_client.recent_inbound", self.inbound),
+                  mock.patch("gmail_client.fetch_message", return_value=self.msg),
+                  mock.patch("voice.classify_reply", self.classify),
+                  mock.patch("voice.suggest_reply", return_value="Tuesday works."),
+                  mock.patch("notify.priority_alert", self.alert),
+                  mock.patch("notify.quiet_notice", self.quiet)]:
+            p.start()
+        self.addCleanup(mock.patch.stopall)
+
+    def row(self, sql):
+        with db.connect() as c:
+            return tuple(c.execute(sql).fetchone())
+
+    def reply_alerts(self):
+        return [c for c in self.alert.call_args_list if c.args[0].startswith("Reply from")]
+
+    def retry_now(self):
+        with db.connect() as c:
+            db.set_state(c, "pending_retry_at", "0")
+        replies.poll_once()
+
+    def test_alerts_at_once_holds_follow_up_and_alerts_only_once(self):
+        replies.poll_once()
+        replies.poll_once()
+        self.assertEqual(len(self.reply_alerts()), 1)
+        self.assertIn("Tuesday", self.reply_alerts()[0].args[1])
+        self.assertEqual(self.reply_alerts()[0].kwargs["thread_id"], "T1")
+        self.assertEqual(self.row("SELECT status FROM leads"), ("replied",))
+        self.assertEqual(self.row("SELECT classification FROM replies"), ("pending",))
+        self.assertEqual(self.classify.call_count, 1)                # no retry before the wait
+        self.assertTrue(any("credits" in c.args[0].lower() for c in self.alert.call_args_list))
+
+    def test_sorted_later_even_after_leaving_the_inbox_listing(self):
+        replies.poll_once()
+        self.inbound.return_value = []
+        self.classify.side_effect = None
+        self.classify.return_value = {"category": "stop_request", "reason": "r"}
+        self.retry_now()
+        self.assertEqual(self.row("SELECT classification FROM replies"), ("stop_request",))
+        self.assertEqual(self.row("SELECT status FROM leads"), ("suppressed",))
+        self.assertEqual(self.row("SELECT COUNT(*) FROM suppression"), (1,))
+
+    def test_later_needs_response_brings_the_suggested_reply(self):
+        replies.poll_once()
+        self.classify.side_effect = None
+        self.classify.return_value = {"category": "needs_response", "reason": "r"}
+        self.retry_now()
+        self.assertEqual(self.reply_alerts()[-1].kwargs["suggested_reply"], "Tuesday works.")
+        self.assertEqual(self.row("SELECT classification, suggested_reply FROM replies"),
+                         ("needs_response", "Tuesday works."))
+
+    def test_later_auto_reply_lifts_the_hold(self):
+        replies.poll_once()
+        self.classify.side_effect = None
+        self.classify.return_value = {"category": "auto_reply", "reason": "r"}
+        self.retry_now()
+        self.assertEqual(self.row("SELECT status FROM leads"), ("sent",))
+
+    def test_gives_up_on_a_reply_that_always_fails_but_keeps_the_hold(self):
+        self.classify.side_effect = RuntimeError("no structured output")
+        replies.poll_once()
+        for _ in range(config.PENDING_REPLY_MAX_FAILURES + 3):
+            self.retry_now()
+        self.assertEqual(self.classify.call_count, 1 + config.PENDING_REPLY_MAX_FAILURES)
+        self.assertEqual(self.row("SELECT classification FROM replies"), ("unsorted",))
+        self.assertEqual(self.row("SELECT status FROM leads"), ("replied",))
+        self.assertEqual(len(self.reply_alerts()), 1)
 
 
 class RepoHygieneTests(unittest.TestCase):
@@ -889,6 +1189,7 @@ class GraceWindowTests(unittest.TestCase):
                   mock.patch("voice.fact_check", return_value={"ok": True, "problems": []}),
                   mock.patch("gmail_client.send_email",
                              side_effect=lambda **kw: self.sent.append(kw) or {"id": "m", "threadId": "t"}),
+                  mock.patch("gmail_client.check_login"),
                   mock.patch("notify.priority_alert"), mock.patch("notify.quiet_notice")]:
             p.start()
         self.addCleanup(mock.patch.stopall)

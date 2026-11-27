@@ -32,6 +32,7 @@ from typing import Optional
 
 import config
 import db
+import health
 import voice
 
 log = logging.getLogger("outreach.intake")
@@ -45,6 +46,13 @@ _ROLE_MAILBOX = re.compile(
     r"^(no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply|mailer-daemon|postmaster|abuse|privacy|"
     r"legal|press|support|agency|agencies|staffing|recruitment)@", re.I)   # agencies aren't startups
 
+
+# Personal mailboxes: a hiring post that lists one is an individual, not a company inbox.
+_FREE_MAIL = {
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+    "yahoo.com", "ymail.com", "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com",
+    "pm.me", "gmx.com", "mail.com", "hey.com", "fastmail.com",
+}
 
 # Country-code domains that mean "company is not in the US". (.ai/.io/.co/.dev/.app are used by
 # plenty of US startups, so they are NOT listed.)
@@ -66,13 +74,12 @@ def _get_json(url: str):
         return json.load(r)
 
 
-def latest_thread() -> Optional[dict]:
-    """The newest 'Ask HN: Who is hiring?' story, or None."""
-    hits = _get_json(f"{API}/search_by_date?tags=story,author_whoishiring&hitsPerPage=6")["hits"]
-    for h in hits:
-        if re.match(r"^Ask HN: Who is hiring\?", h.get("title", "")):
-            return {"id": str(h["objectID"]), "title": h["title"]}
-    return None
+def recent_threads(n: int = 1) -> list[dict]:
+    """The `n` newest 'Ask HN: Who is hiring?' stories, newest first (one is posted each month)."""
+    hits = _get_json(f"{API}/search_by_date?tags=story,author_whoishiring&hitsPerPage=12")["hits"]
+    threads = [{"id": str(h["objectID"]), "title": h["title"]}
+               for h in hits if re.match(r"^Ask HN: Who is hiring\?", h.get("title", ""))]
+    return threads[:n]
 
 
 def to_text(html_s: str) -> str:
@@ -172,6 +179,9 @@ def judge(post_text: str, found: dict) -> tuple[Optional[dict], str]:
         return None, "email not found verbatim in post"
     if _ROLE_MAILBOX.match(email):
         return None, "no-reply/role mailbox"
+    domain = email.split("@", 1)[1]
+    if domain in _FREE_MAIL or domain.startswith("alumni."):
+        return None, "personal mailbox, not a company address"
     if email.rsplit(".", 1)[-1] in _NON_US_TLDS:         # a country-code domain is an explicit non-US signal
         return None, "non-US email domain"
 
@@ -273,11 +283,16 @@ def run_once(dry_run: bool = False, max_posts: Optional[int] = None) -> dict:
     inspect the decisions. Returns {'thread', 'scanned', 'added', 'skipped': {reason: n}, 'leads': [...]}.
     """
     summary = {"thread": None, "scanned": 0, "added": 0, "skipped": Counter(), "leads": []}
-    thread = latest_thread()
-    if not thread:
+    threads = recent_threads(config.INTAKE_THREADS)
+    if not threads:
         return summary
-    summary["thread"] = thread["title"]
-    posts = fetch_posts(thread["id"])
+    summary["thread"] = " + ".join(t["title"] for t in threads)
+    posts: list[dict] = []                                   # newest thread first
+    for t in threads:
+        try:
+            posts += fetch_posts(t["id"])
+        except Exception as exc:                             # one bad thread must not lose the others
+            log.warning("could not read thread %s: %s", t["title"], exc)
     max_posts = max_posts or config.INTAKE_MAX_POSTS_PER_RUN
     min_ts = time.time() - config.INTAKE_POST_MAX_AGE_DAYS * 86400
 
@@ -316,6 +331,8 @@ def run_once(dry_run: bool = False, max_posts: Optional[int] = None) -> dict:
             try:
                 found = extract(post["text"])
             except Exception as exc:                          # API hiccup: retry next run
+                if health.diagnose(exc):                      # no credits / bad key: every
+                    raise                                     # other post would fail the same way
                 log.warning("extraction failed for post %s: %s", post["id"], exc)
                 continue
             row, why = judge(post["text"], found)

@@ -109,6 +109,11 @@ checks the Host header, and requires a custom header for uploads.
   opt-out text.
 - Bounces suppress the address; 3 bounces in the last 10 sends, or any Gmail error, auto-pauses
   everything and alerts you.
+- The Gmail login is checked before any email is written, so an expired login costs nothing.
+  Failed attempts back off (up to 30 minutes), and an expired login, empty API credits or a
+  rejected API key each raise a banner.
+- A reply reaches you even if Claude is unavailable: you are alerted at once, follow-ups to that
+  person are held, and the reply is sorted later.
 - Every sent email is stored in full (audit log).
 
 ## Adding a campaign

@@ -74,6 +74,14 @@ def service():
     return build("gmail", "v1", credentials=_credentials(), cache_discovery=False)
 
 
+def check_login() -> None:
+    """
+    Prove the saved login still works, with one tiny read-only call. Raises RefreshError if it
+    has expired or been revoked. The engine calls this BEFORE paying Claude to write an email.
+    """
+    service().users().getProfile(userId="me").execute()
+
+
 def my_address() -> str:
     return service().users().getProfile(userId="me").execute()["emailAddress"].lower()
 

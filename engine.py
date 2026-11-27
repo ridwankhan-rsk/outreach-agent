@@ -10,6 +10,9 @@ Order of work each cycle:
   2. is the next-send timer still running? -> wait
   3. any follow-up due?                    -> send it (follow-ups come first)
   4. else the oldest queued new lead       -> write, check, send
+
+Writing an email costs money, so before the first draft of a cycle we confirm the Gmail login
+still works. Otherwise an expired login would mean paying for drafts that can never be sent.
 """
 from __future__ import annotations
 
@@ -140,6 +143,15 @@ def send_cycle(dry_run: bool = False) -> str:
         if not dry_run and db.now() < int(db.get_state(conn, "next_send_at", "0")):
             return "waiting for next send slot"
 
+        login_ok = dry_run                      # a dry run never sends, so needs no Gmail
+
+        def require_gmail() -> None:
+            """Checked once per cycle, only when we are about to write an email."""
+            nonlocal login_ok
+            if not login_ok:
+                gmail_client.check_login()      # raises if expired -> nothing gets drafted
+                login_ok = True
+
         # ---- 1. follow-ups come first ------------------------------------- #
         fu = _next_followup(conn, campaigns)
         if fu:
@@ -147,6 +159,7 @@ def send_cycle(dry_run: bool = False) -> str:
             ok, why = guard.pre_send_checks(conn, campaign, fu, kind="followup")
             if ok:
                 data = json.loads(fu["data_json"])
+                require_gmail()
                 draft = voice.generate_followup(
                     campaign, data, {"subject": fu["s_subject"], "body": fu["s_body"]}
                 )
@@ -157,6 +170,7 @@ def send_cycle(dry_run: bool = False) -> str:
                     return "sent follow-up" if sent else "send failed"
                 # Park it so we don't re-draft (and re-pay for) this follow-up every 2 minutes.
                 db.set_lead_status(conn, fu["id"], "followup_blocked", why)
+                conn.commit()                   # keep it even if a later step in this cycle fails
                 log.warning("follow-up for %s blocked: %s", fu["email"], why)
             elif why in _GLOBAL_WAIT:
                 return why
@@ -187,10 +201,12 @@ def send_cycle(dry_run: bool = False) -> str:
                 continue                             # this lead can't go now; try the next
 
             data = json.loads(lead["data_json"])
+            require_gmail()
             draft, ok, why = draft_with_retry(campaign, data)
             drafted += 1
             if not ok:
                 db.set_lead_status(conn, lead["id"], "blocked", why)
+                conn.commit()                   # never pay to re-draft a lead already blocked
                 log.warning("blocked %s: %s", lead["email"], why)
                 if drafted >= MAX_DRAFTS_PER_CYCLE:
                     return "several drafts blocked; will retry next cycle"

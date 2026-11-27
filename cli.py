@@ -241,7 +241,7 @@ def cmd_replies(_):
     with db.connect() as conn:
         rows = conn.execute(
             "SELECT r.*, l.name, l.org FROM replies r LEFT JOIN leads l ON l.id=r.lead_id "
-            "WHERE r.classification IN ('needs_response','decline','stop_request') "
+            "WHERE r.classification IN ('needs_response','decline','stop_request','pending','unsorted') "
             "ORDER BY r.received_at DESC LIMIT 10"
         ).fetchall()
     for r in rows:
