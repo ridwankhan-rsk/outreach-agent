@@ -1095,6 +1095,22 @@ class UnsortedReplyTests(unittest.TestCase):
         self.assertEqual(len(self.reply_alerts()), 1)
 
 
+class SendWindowZoneTests(unittest.TestCase):
+    """The window is 9:00-20:00 Eastern, so 6:00-17:00 Pacific, whatever the Mac's clock says."""
+    def test_window_is_eastern_whatever_the_zone_of_the_input(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        pt = ZoneInfo("America/Los_Angeles")
+        wed = lambda h, m=0: datetime(2026, 12, 2, h, m, tzinfo=pt)     # a Wednesday, Pacific
+        self.assertFalse(guard.in_send_window(wed(5, 59)))
+        self.assertTrue(guard.in_send_window(wed(6, 0)))
+        self.assertTrue(guard.in_send_window(wed(16, 59)))
+        self.assertFalse(guard.in_send_window(wed(17, 0)))
+        self.assertFalse(guard.in_send_window(datetime(2026, 12, 5, 10, tzinfo=pt)))    # Saturday
+        self.assertTrue(guard.in_send_window(datetime(2026, 12, 2, 9)))      # naive = Eastern
+        self.assertFalse(guard.in_send_window(datetime(2026, 12, 2, 20)))
+
+
 class RepoHygieneTests(unittest.TestCase):
     """Real people's email addresses must never be committed (this repo is public)."""
     ROOT = Path(__file__).resolve().parent.parent

@@ -155,7 +155,7 @@ def cmd_status(_):
               "NONE UPLOADED" + (" — these campaigns won't send: " + ", ".join(attaching)
                                  if attaching else "")))
         print(f"Send window:  {'open now' if guard.in_send_window() else 'closed now'} "
-              f"(weekdays {config.SEND_HOUR_START}:00–{config.SEND_HOUR_END}:00)")
+              f"(weekdays {config.SEND_HOUR_START}:00–{config.SEND_HOUR_END}:00 Eastern)")
         print(f"Sent today:   {db.sends_since(conn, db.local_midnight_epoch())} "
               f"/ {guard.daily_limit(conn)} (ramp-up cap)")
         print(f"Last 7 days:  {db.sends_since(conn, db.now() - 7 * 86400)} / {config.WEEKLY_CAP}")

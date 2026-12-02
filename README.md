@@ -98,7 +98,7 @@ Remove button), and recent replies. It needs a private token (the command opens 
 checks the Host header, and requires a custom header for uploads.
 
 ## Safety rules enforced in code (`guard.py`, `config.py`)
-- Weekdays 9:00–20:00 by your computer's clock only; random 8–25 minute gaps between sends.
+- Weekdays 9:00–20:00 Eastern only (6:00–17:00 on a Pacific-time Mac); random 8–25 minute gaps between sends.
 - Daily cap ramps up over four weeks; weekly cap; per-campaign daily caps.
 - Leads missing a campaign's required fields are blocked, never guessed.
 - Static checks (placeholders, guessed titles like "Mr./Ms.", relative time like "last summer",

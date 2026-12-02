@@ -96,10 +96,12 @@ CHECK_MODEL = "claude-haiku-5-5"    # fact-check / classify replies (cheap + fas
 RAMP_SCHEDULE = [(0, 10), (7, 20), (14, 30), (21, 40)]
 WEEKLY_CAP = 200                     # hard cap on sends in any rolling 7 days
 
-# Only send during "normal human" hours, weekdays, by this computer's clock. 9:00-20:00 on an
-# Eastern-time Mac is 6:00-17:00 Pacific, so it also covers a business day on the west coast.
-SEND_HOUR_START = 9                  # 9:00
-SEND_HOUR_END = 20                   # 20:00 (no sends at/after this hour)
+# Only send on weekdays, 9:00-20:00 EASTERN time, wherever this computer is. On a Pacific-time
+# Mac that is 6:00-17:00 local. The zone is fixed here so travelling or changing the Mac's clock
+# does not move the window.
+SEND_TIMEZONE = "America/New_York"
+SEND_HOUR_START = 9                  # 9:00 Eastern
+SEND_HOUR_END = 20                   # 20:00 Eastern (no sends at/after this hour)
 SEND_WEEKDAYS = {0, 1, 2, 3, 4}      # Mon=0 ... Sun=6
 
 # Random gap between two sends, so mail doesn't go out in a robotic burst.

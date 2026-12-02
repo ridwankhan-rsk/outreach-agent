@@ -16,6 +16,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -76,7 +77,12 @@ def daily_limit(conn) -> int:
 
 
 def in_send_window(now: Optional[datetime] = None) -> bool:
-    now = now or datetime.now()
+    """
+    True on a weekday between SEND_HOUR_START and SEND_HOUR_END in config.SEND_TIMEZONE (Eastern),
+    whatever zone the computer is set to. A naive `now` is taken to be Eastern already.
+    """
+    tz = ZoneInfo(config.SEND_TIMEZONE)
+    now = datetime.now(tz) if now is None else (now.astimezone(tz) if now.tzinfo else now)
     return (
         now.weekday() in config.SEND_WEEKDAYS
         and config.SEND_HOUR_START <= now.hour < config.SEND_HOUR_END

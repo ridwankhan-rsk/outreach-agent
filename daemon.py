@@ -7,7 +7,7 @@ Every few seconds it checks two timers:
 
 "Active whenever you use the laptop": launchd starts this at login, and the loop simply stops
 making progress while the Mac sleeps (time passes, then the next tick catches up). It does not
-send anything outside the weekday send window (9 am-8 pm local) (see config.py), so waking the laptop at 2 am
+send anything outside the weekday send window (9 am-8 pm Eastern) (see config.py), so waking the laptop at 2 am
 won't cause a burst of mail.
 """
 from __future__ import annotations
